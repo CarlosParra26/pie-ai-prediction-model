@@ -42,6 +42,7 @@ from .schemas import (
     QuestionResponse,
     QuestionScoreDetail,
     QuestionType,
+    ResponseMode,
     RubricBreakdown,
     TrainRequest,
     TrainResponse,
@@ -266,17 +267,55 @@ class OnlineExamModel:
 
             for question in request.questions:
                 answer = answers_by_id.get(question.question_id)
+                response_mode = self._resolve_response_mode(
+                    question.model_dump(mode="python"),
+                    answer.model_dump(mode="python") if answer else None,
+                )
+
+                if not self._should_evaluate_response_mode(response_mode):
+                    continue
+
+                effective_type = self._resolve_model_question_type(
+                    question.type,
+                    response_mode,
+                )
+                if effective_type is None:
+                    continue
+
                 if not answer:
+                    score_detail = self._build_missing_answer_detail(
+                        question_id=question.question_id,
+                        question_type=effective_type,
+                        language=question.language,
+                    )
+                    self._log_question_evaluation(
+                        question_payload=question.model_dump(mode="python"),
+                        answer_payload=None,
+                        score_detail=score_detail,
+                        response_mode=response_mode,
+                        effective_type=effective_type,
+                    )
+                    per_question.append(score_detail)
+                    evaluated_questions.append(question)
                     continue
 
                 score_detail = self._evaluate_question(
+                    question_payload=question.model_dump(mode="python"),
+                    answer_payload=answer.model_dump(mode="python"),
                     question_id=question.question_id,
-                    question_type=question.type,
+                    question_type=effective_type,
                     question_text=question.text,
                     answer_text=answer.answer_text,
                     answer_list=answer.answer_list,
                     language=question.language,
                     time_spent_sec=answer.time_spent_sec,
+                )
+                self._log_question_evaluation(
+                    question_payload=question.model_dump(mode="python"),
+                    answer_payload=answer.model_dump(mode="python"),
+                    score_detail=score_detail,
+                    response_mode=response_mode,
+                    effective_type=effective_type,
                 )
                 per_question.append(score_detail)
                 evaluated_questions.append(question)
@@ -306,7 +345,10 @@ class OnlineExamModel:
             overall_weight_total = 0.0
 
             for q, detail in zip(evaluated_questions, per_question):
-                q_info = self.question_pool.get(q.question_id, {})
+                q_info = self._resolve_question_info(
+                    q.question_id,
+                    q.model_dump(mode="python"),
+                )
                 difficulty = float(q_info.get("difficulty", 3))
                 overall_weighted_sum += detail.score * difficulty
                 overall_weight_total += difficulty
@@ -344,6 +386,8 @@ class OnlineExamModel:
                 "writing_avg": str(round(writing_avg, 4)),
                 "overall_avg": str(round(overall_avg, 4)),
                 "level_score": str(round(level_score, 4)),
+                "scoring_scope": request.evaluation_scope or "open_responses_only",
+                "response_modes_evaluated": "TEXT,SPEECH",
             }
 
             # Calcula confianza global
@@ -360,6 +404,88 @@ class OnlineExamModel:
                 evaluation_meta=evaluation_meta,
             )
 
+    def _resolve_response_mode(
+        self,
+        question_payload: Dict,
+        answer_payload: Optional[Dict] = None,
+    ) -> Optional[ResponseMode]:
+        """Usa response_mode como fuente de verdad; si no existe, hace fallback por type."""
+        for payload in (answer_payload or {}, question_payload):
+            raw = payload.get("response_mode")
+            if isinstance(raw, ResponseMode):
+                return raw
+            if raw is not None:
+                try:
+                    return ResponseMode(raw)
+                except Exception:
+                    pass
+
+        q_type = question_payload.get("type")
+        try:
+            q_type_enum = q_type if isinstance(q_type, QuestionType) else QuestionType(q_type)
+        except Exception:
+            return None
+
+        if q_type_enum in {QuestionType.WRITING_TEXT, QuestionType.open, QuestionType.short_answer, QuestionType.essay}:
+            return ResponseMode.TEXT
+        if q_type_enum == QuestionType.SPEAKING_RECORD:
+            return ResponseMode.SPEECH
+        if q_type_enum in {QuestionType.AUDIO, QuestionType.VIDEO}:
+            answer_text = (answer_payload or {}).get("answer_text")
+            if isinstance(answer_text, str) and answer_text.strip():
+                return ResponseMode.TEXT
+        return None
+
+    def _should_evaluate_response_mode(self, response_mode: Optional[ResponseMode]) -> bool:
+        return response_mode in {ResponseMode.TEXT, ResponseMode.SPEECH}
+
+    def _resolve_model_question_type(
+        self,
+        question_type: QuestionType,
+        response_mode: Optional[ResponseMode],
+    ) -> Optional[QuestionType]:
+        """Separa estímulo de modalidad de respuesta."""
+        if response_mode == ResponseMode.TEXT:
+            return QuestionType.WRITING_TEXT
+        if response_mode == ResponseMode.SPEECH:
+            return QuestionType.SPEAKING_RECORD
+        if question_type.is_open_text() or question_type.is_speaking():
+            return question_type
+        return None
+
+    def _build_missing_answer_detail(
+        self,
+        question_id: str,
+        question_type: QuestionType,
+        language: Language,
+    ) -> QuestionScoreDetail:
+        explanation = (
+            "No response received for this open question."
+            if language == Language.en
+            else "No se recibió respuesta para esta pregunta abierta."
+        )
+        return QuestionScoreDetail(
+            question_id=question_id,
+            type=question_type,
+            score=0.0,
+            max_score=1.0,
+            explanation=explanation,
+            confidence=0.98,
+            needs_human_review=False,
+            language_detected=language,
+            detected_issues=[
+                "Missing response."
+                if language == Language.en
+                else "Respuesta faltante."
+            ],
+            revision_suggestions=[
+                "Submit an answer for this prompt."
+                if language == Language.en
+                else "Envíe una respuesta para esta consigna."
+            ],
+            evaluation_details={"missing_answer": True},
+        )
+
     def _evaluate_question(
         self,
         question_id: str,
@@ -369,6 +495,8 @@ class OnlineExamModel:
         answer_list: Optional[List[str]] = None,
         language: Language = Language.fr,
         time_spent_sec: float = 0.0,
+        question_payload: Optional[Dict] = None,
+        answer_payload: Optional[Dict] = None,
     ) -> QuestionScoreDetail:
         """
         Evalúa una pregunta individual según su QuestionType.
@@ -388,41 +516,41 @@ class OnlineExamModel:
         # Texto libre (WRITING_TEXT / open / short_answer / essay)
         if question_type.is_open_text():
             return self._evaluate_open_text(
-                question_id, question_type, answer_text, language
+                question_id, question_type, answer_text, language, question_payload, answer_payload, time_spent_sec
             )
 
         # Opción múltiple (SINGLE_CHOICE / mcq / IMAGE)
         if question_type.is_choice_based():
             return self._evaluate_choice(
-                question_id, question_type, answer_text, language
+                question_id, question_type, answer_text, language, question_payload
             )
 
         # Rellenar espacios en blanco (FILL_BLANK)
         if question_type.is_fill_blank():
             return self._evaluate_fill_blank(
-                question_id, question_type, answer_text, language
+                question_id, question_type, answer_text, language, question_payload
             )
 
         # Ordenar elementos (ORDERING)
         if question_type.is_ordering():
             return self._evaluate_ordering(
-                question_id, question_type, answer_list or [], language
+                question_id, question_type, answer_list or [], language, question_payload
             )
 
         # Grabación de voz (SPEAKING_RECORD)
         if question_type.is_speaking():
             return self._evaluate_speaking_record(
-                question_id, question_type, answer_text, language
+                question_id, question_type, answer_text, language, question_payload
             )
 
-        # Tipos futuros (AUDIO / VIDEO) → posible revisión
+        # Tipos futuros (AUDIO / VIDEO) → degradación automática
         if question_type.requires_human_review_by_default():
             msg = (
                 f"Question type '{question_type.value}' is not yet scored automatically. "
-                "Pending human review."
+                "Automatic fallback score applied."
                 if language == Language.en
                 else f"El tipo '{question_type.value}' no tiene scoring automático aún. "
-                "Pendiente de revisión humana."
+                "Se aplicó un fallback automático."
             )
             return QuestionScoreDetail(
                 question_id=question_id,
@@ -430,9 +558,23 @@ class OnlineExamModel:
                 score=0.0,
                 max_score=1.0,
                 explanation=msg,
-                confidence=0.0,
-                needs_human_review=True,
+                confidence=0.2,
+                needs_human_review=False,
                 language_detected=language,
+                detected_issues=[
+                    "Unsupported question type."
+                    if language == Language.en
+                    else "Tipo de pregunta no soportado."
+                ],
+                revision_suggestions=[
+                    "Provide a text answer or transcript for automatic scoring."
+                    if language == Language.en
+                    else "Proporcione una respuesta textual o transcripción para scoring automático."
+                ],
+                evaluation_details={
+                    "automation_status": "fallback_automatic",
+                    "unsupported_question_type": question_type.value,
+                },
             )
 
         # Fallback genérico
@@ -443,8 +585,9 @@ class OnlineExamModel:
             max_score=1.0,
             explanation="Tipo de pregunta no reconocido.",
             confidence=0.3,
-            needs_human_review=True,
+            needs_human_review=False,
             language_detected=language,
+            evaluation_details={"automation_status": "generic_fallback"},
         )
 
     # Helpers de evaluación por tipo
@@ -455,11 +598,15 @@ class OnlineExamModel:
         question_type: QuestionType,
         answer_text: str,
         language: Language,
+        question_payload: Optional[Dict] = None,
+        answer_payload: Optional[Dict] = None,
+        time_spent_sec: float = 0.0,
     ) -> QuestionScoreDetail:
         """Evalúa preguntas de texto libre con rúbrica DELF."""
-        question_info = self.question_pool.get(question_id, {})
+        question_info = self._resolve_question_info(question_id, question_payload)
         rubric = question_info.get("rubric")
         expected_keywords = question_info.get("expected_keywords", [])
+        prompt_context = self._build_question_context_text(question_info)
 
         if rubric and isinstance(rubric, dict):
             try:
@@ -472,8 +619,13 @@ class OnlineExamModel:
         score_result = self.open_response_scorer.score(
             response_text=answer_text,
             rubric=rubric_obj,
+            prompt_text=prompt_context,
             language=language,
             expected_keywords=expected_keywords,
+            min_word_count=question_info.get("min_word_count"),
+            provided_word_count=(answer_payload or {}).get("word_count"),
+            time_spent_sec=time_spent_sec,
+            scoring_mode="writing",
         )
         return QuestionScoreDetail(
             question_id=question_id,
@@ -485,6 +637,10 @@ class OnlineExamModel:
             needs_human_review=score_result.needs_human_review,
             rubric_breakdown=score_result.rubric_breakdown,
             language_detected=score_result.language_detected,
+            detected_issues=score_result.detected_issues,
+            strengths=score_result.strengths,
+            revision_suggestions=score_result.revision_suggestions,
+            evaluation_details=score_result.evaluation_details,
         )
 
     def _evaluate_choice(
@@ -493,9 +649,10 @@ class OnlineExamModel:
         question_type: QuestionType,
         answer_text: str,
         language: Language,
+        question_payload: Optional[Dict] = None,
     ) -> QuestionScoreDetail:
         """Evalúa preguntas de opción múltiple (SINGLE_CHOICE / MCQ / IMAGE)."""
-        question_info = self.question_pool.get(question_id, {})
+        question_info = self._resolve_question_info(question_id, question_payload)
         correct_answer = question_info.get("answer", "")
 
         is_correct = answer_text.strip().lower() == correct_answer.strip().lower()
@@ -523,9 +680,10 @@ class OnlineExamModel:
         question_type: QuestionType,
         answer_text: str,
         language: Language,
+        question_payload: Optional[Dict] = None,
     ) -> QuestionScoreDetail:
         """Evalúa preguntas de rellenar hueco."""
-        question_info = self.question_pool.get(question_id, {})
+        question_info = self._resolve_question_info(question_id, question_payload)
         accepted_answers: List[str] = question_info.get("accepted_answers") or []
 
         s, conf, explanation = score_fill_blank(answer_text, accepted_answers, language)
@@ -546,9 +704,10 @@ class OnlineExamModel:
         question_type: QuestionType,
         answer_list: List[str],
         language: Language,
+        question_payload: Optional[Dict] = None,
     ) -> QuestionScoreDetail:
         """Evalúa preguntas de ordenar elementos."""
-        question_info = self.question_pool.get(question_id, {})
+        question_info = self._resolve_question_info(question_id, question_payload)
         correct_order: List[str] = question_info.get("correct_order") or []
 
         s, conf, explanation = score_ordering(answer_list, correct_order, language)
@@ -569,14 +728,16 @@ class OnlineExamModel:
         question_type: QuestionType,
         answer_text: str,
         language: Language,
+        question_payload: Optional[Dict] = None,
     ) -> QuestionScoreDetail:
         """
         Evalúa preguntas de grabación de voz.
 
         Si hay transcripción disponible (answer_text), usa el OpenResponseScorer.
-        Si no, marca para revisión humana.
+        Si no, aplica un fallback automático conservador.
         """
-        question_info = self.question_pool.get(question_id, {})
+        question_info = self._resolve_question_info(question_id, question_payload)
+        prompt_context = self._build_question_context_text(question_info)
 
         # Si se envió transcripción, puntúa como texto libre
         if answer_text and answer_text.strip():
@@ -593,8 +754,10 @@ class OnlineExamModel:
             score_result = self.open_response_scorer.score(
                 response_text=answer_text,
                 rubric=rubric_obj,
+                prompt_text=prompt_context,
                 language=language,
                 expected_keywords=expected_keywords,
+                scoring_mode="speaking_transcript",
             )
             return QuestionScoreDetail(
                 question_id=question_id,
@@ -603,16 +766,23 @@ class OnlineExamModel:
                 max_score=1.0,
                 explanation=score_result.explanation,
                 confidence=score_result.confidence * 0.85,  # penalización por transcripción
-                needs_human_review=True,
+                needs_human_review=False,
                 rubric_breakdown=score_result.rubric_breakdown,
                 language_detected=score_result.language_detected,
+                detected_issues=score_result.detected_issues,
+                strengths=score_result.strengths,
+                revision_suggestions=score_result.revision_suggestions,
+                evaluation_details={
+                    **score_result.evaluation_details,
+                    "automation_status": "speech_transcript_scored",
+                },
             )
 
-        # Sin transcripción: revisión humana
+        # Sin transcripción: fallback automático
         msg = (
-            "Speaking record received. Pending human review (no transcript available)."
+            "Speaking record received without transcript. Automatic fallback score applied."
             if language == Language.en
-            else "Grabación recibida. Pendiente de revisión humana (sin transcripción disponible)."
+            else "Grabación recibida sin transcripción. Se aplicó un fallback automático."
         )
         return QuestionScoreDetail(
             question_id=question_id,
@@ -620,9 +790,120 @@ class OnlineExamModel:
             score=0.0,
             max_score=1.0,
             explanation=msg,
-            confidence=0.0,
-            needs_human_review=True,
+            confidence=0.2,
+            needs_human_review=False,
             language_detected=language,
+            detected_issues=[
+                "Missing transcript for speaking response."
+                if language == Language.en
+                else "Falta transcripción para la respuesta oral."
+            ],
+            revision_suggestions=[
+                "Attach a transcript to improve automatic scoring."
+                if language == Language.en
+                else "Adjunte una transcripción para mejorar el scoring automático."
+            ],
+            evaluation_details={
+                "automation_status": "speech_without_transcript_fallback",
+                "missing_transcript": True,
+            },
+        )
+
+    def _resolve_question_info(
+        self,
+        question_id: str,
+        question_payload: Optional[Dict] = None,
+    ) -> Dict:
+        """
+        Combina metadata precargada con metadata inline del examen.
+
+        La info enviada en /predict tiene prioridad sobre el question_pool para
+        permitir evaluar preguntas nuevas no registradas previamente.
+        """
+        question_info = dict(self.question_pool.get(question_id, {}))
+        if question_payload:
+            inline = {
+                key: value
+                for key, value in question_payload.items()
+                if value is not None
+            }
+            question_info.update(inline)
+        return question_info
+
+    def _build_question_context_text(self, question_info: Dict) -> str:
+        """Construye contexto textual robusto usando stimulus_type y media disponibles."""
+        parts: List[str] = []
+        text = (question_info.get("text") or "").strip()
+        if text:
+            parts.append(text)
+
+        stimulus_type = question_info.get("stimulus_type")
+        if stimulus_type:
+            parts.append(f"Stimulus type: {stimulus_type}")
+
+        supplemental = (question_info.get("supplemental_context_text") or "").strip()
+        if supplemental:
+            parts.append(supplemental)
+
+        direct_context_fields = [
+            ("image_description", "Image description"),
+            ("audio_transcript", "Audio transcript"),
+            ("video_transcript", "Video transcript"),
+            ("video_description", "Video description"),
+        ]
+        for field, label in direct_context_fields:
+            value = (question_info.get(field) or "").strip()
+            if value:
+                parts.append(f"{label}: {value}")
+
+        media_context = question_info.get("media_context") or []
+        for item in media_context:
+            if not isinstance(item, dict):
+                continue
+            kind = item.get("kind", "MEDIA")
+            description = (item.get("description") or "").strip()
+            transcript = (item.get("transcript") or "").strip()
+            if description:
+                parts.append(f"{kind} description: {description}")
+            if transcript:
+                parts.append(f"{kind} transcript: {transcript}")
+
+        return "\n".join(part for part in parts if part)
+
+    def _log_question_evaluation(
+        self,
+        question_payload: Dict,
+        answer_payload: Optional[Dict],
+        score_detail: QuestionScoreDetail,
+        response_mode: Optional[ResponseMode],
+        effective_type: Optional[QuestionType],
+    ) -> None:
+        """Imprime exactamente qué pregunta se calificó, con qué respuesta y cuál fue el resultado."""
+        answer_text = (answer_payload or {}).get("answer_text")
+        answer_list = (answer_payload or {}).get("answer_list")
+        trace_payload = {
+            "question_id": question_payload.get("question_id"),
+            "question_type": str(question_payload.get("type")),
+            "effective_type": effective_type.value if effective_type else None,
+            "response_mode": response_mode.value if response_mode else None,
+            "question_text": question_payload.get("text"),
+            "answer_being_scored": answer_list if answer_list else answer_text,
+            "score": score_detail.score,
+            "explanation": score_detail.explanation,
+            "language_detected": (
+                score_detail.language_detected.value
+                if hasattr(score_detail.language_detected, "value")
+                else score_detail.language_detected
+            ),
+            "detected_issues": score_detail.detected_issues,
+            "strengths": score_detail.strengths,
+            "revision_suggestions": score_detail.revision_suggestions,
+            "evaluation_details": score_detail.evaluation_details,
+        }
+        logger.info(
+            "QUESTION EVALUATION TRACE [question_id=%s]:\n%s",
+            question_payload.get("question_id"),
+            json.dumps(trace_payload, ensure_ascii=False, indent=4),
         )
 
     # Training

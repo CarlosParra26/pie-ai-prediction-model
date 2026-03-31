@@ -1,0 +1,98 @@
+{
+  "english": [
+    {
+      "id": "en_good_a1_description",
+      "level": "A1",
+      "task_type": "description",
+      "prompt": "Describe the scene. Include who the people are, where they are, what they are doing, and how they feel.",
+      "required_points": ["people", "where", "doing", "feel"],
+      "response": "The family is in a park. The parents are sitting on the grass with two children. They are talking and eating together. They look happy and relaxed.",
+      "expected_score_min": 0.62,
+      "expected_score_max": 0.95
+    },
+    {
+      "id": "en_short_off_topic",
+      "level": "A1",
+      "task_type": "description",
+      "prompt": "Describe the scene. Include who the people are, where they are, what they are doing, and how they feel.",
+      "required_points": ["people", "where", "doing", "feel"],
+      "response": "not really nice",
+      "min_word_count": 40,
+      "word_count": 3,
+      "time_spent_sec": 8,
+      "expected_score_min": 0.0,
+      "expected_score_max": 0.22
+    },
+    {
+      "id": "en_placeholder_speaking",
+      "level": "A1",
+      "task_type": "explanation",
+      "prompt": "Introduce yourself and explain why you are learning English.",
+      "required_points": ["name", "from", "study or work", "free time", "learning english"],
+      "response": "This is a mock transcription of the spoken response.",
+      "min_word_count": 20,
+      "word_count": 9,
+      "time_spent_sec": 0,
+      "expected_score_min": 0.0,
+      "expected_score_max": 0.18
+    },
+    {
+      "id": "en_slightly_below_min_but_good",
+      "level": "A2",
+      "task_type": "opinion",
+      "prompt": "Give your opinion and explain your reasons clearly.",
+      "required_points": ["libraries", "study"],
+      "response": "In my opinion, public libraries are useful because they give students a quiet place to study and find reliable information.",
+      "min_word_count": 20,
+      "word_count": 18,
+      "time_spent_sec": 55,
+      "expected_score_min": 0.55,
+      "expected_score_max": 0.9
+    },
+    {
+      "id": "en_b2_opinion_balanced",
+      "level": "B2",
+      "task_type": "opinion",
+      "prompt": "Give your opinion on streaming platforms versus cinemas. Present arguments on both sides and conclude clearly.",
+      "required_points": ["opinion", "arguments for streaming", "arguments for cinema", "conclusion"],
+      "response": "In my view, cinemas will not disappear completely, although streaming platforms are now more convenient for many people. Watching films at home is cheaper and more flexible, especially for families. However, cinemas still offer a collective experience, better sound, and fewer distractions. For these reasons, I believe both options will continue to exist, but cinemas may become less common.",
+      "expected_score_min": 0.72,
+      "expected_score_max": 0.98
+    }
+  ],
+  "french": [
+    {
+      "id": "fr_good_a1_description",
+      "level": "A1",
+      "task_type": "description",
+      "prompt": "Décrivez la scène. Indiquez qui sont les personnes, où elles sont, ce qu'elles font et comment elles se sentent.",
+      "required_points": ["personnes", "où", "font", "sentent"],
+      "response": "La famille est dans un parc. Les parents sont assis sur l'herbe avec deux enfants. Ils parlent et mangent ensemble. Ils ont l'air heureux et calmes.",
+      "expected_score_min": 0.62,
+      "expected_score_max": 0.95
+    },
+    {
+      "id": "fr_short_off_topic",
+      "level": "A1",
+      "task_type": "description",
+      "prompt": "Décrivez la scène. Indiquez qui sont les personnes, où elles sont, ce qu'elles font et comment elles se sentent.",
+      "required_points": ["personnes", "où", "font", "sentent"],
+      "response": "pas très bien",
+      "min_word_count": 40,
+      "word_count": 3,
+      "time_spent_sec": 7,
+      "expected_score_min": 0.0,
+      "expected_score_max": 0.22
+    },
+    {
+      "id": "fr_b1_opinion_balanced",
+      "level": "B1",
+      "task_type": "opinion",
+      "prompt": "Donnez votre avis sur les réseaux sociaux. Présentez des avantages, des inconvénients et votre conclusion.",
+      "required_points": ["avis", "avantages", "inconvénients", "conclusion"],
+      "response": "À mon avis, les réseaux sociaux sont utiles, mais ils peuvent aussi créer des problèmes. D'un côté, ils permettent de communiquer rapidement et de partager des informations. D'un autre côté, ils prennent du temps et favorisent parfois la comparaison entre les personnes. En conclusion, je pense qu'ils sont positifs si on les utilise avec modération.",
+      "expected_score_min": 0.68,
+      "expected_score_max": 0.96
+    }
+  ]
+}

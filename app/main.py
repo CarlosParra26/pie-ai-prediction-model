@@ -1,11 +1,8 @@
 from __future__ import annotations
 
-import json
 import logging
 
 from fastapi import FastAPI, HTTPException
-from fastapi.responses import JSONResponse
-
 from .model import MODEL_PATH, OnlineExamModel
 from .schemas import (
     HealthResponse,
@@ -57,8 +54,61 @@ def version() -> dict:
     }
 
 
-@app.post("/predict", response_model=PredictResponse)
-def predict(payload: PredictRequest) -> PredictResponse:
+def _build_backend_prediction_payload(response: PredictResponse) -> dict:
+    response_dict = response.model_dump(mode="json")
+    question_results = []
+    for item in response_dict["per_question"]:
+        rubric = item.get("rubric_breakdown") or {}
+        question_results.append(
+            {
+                "question_id": item["question_id"],
+                "question_type": str(item["type"]).upper(),
+                "score": item["score"],
+                "max_score": item.get("max_score", 1.0),
+                "explanation": item.get("explanation", ""),
+                "confidence": item.get("confidence", 0.0),
+                "needs_human_review": item.get("needs_human_review", False),
+                "language_detected": item.get("language_detected"),
+                "rubric_breakdown": {
+                    "task_completion": rubric.get("task_realisation"),
+                    "grammar": rubric.get("morphosyntax"),
+                    "vocabulary": rubric.get("lexicon"),
+                    "coherence": rubric.get("coherence"),
+                    "sociolinguistic": rubric.get("sociolinguistic"),
+                },
+                "detected_issues": item.get("detected_issues", []),
+                "strengths": item.get("strengths", []),
+                "revision_suggestions": item.get("revision_suggestions", []),
+                "evaluation_details": item.get("evaluation_details", {}),
+            }
+        )
+
+    evaluation_meta = dict(response_dict.get("evaluation_meta", {}))
+    response_modes_evaluated = evaluation_meta.get("response_modes_evaluated")
+    if isinstance(response_modes_evaluated, str):
+        evaluation_meta["response_modes_evaluated"] = [
+            item for item in response_modes_evaluated.split(",") if item
+        ]
+    prediction = {
+        "estimated_level": response_dict["estimated_level"],
+        "confidence": response_dict["confidence"],
+        "overall_avg": float(evaluation_meta.get("overall_avg", 0.0)),
+        "writing_avg": float(evaluation_meta.get("writing_avg", 0.0)),
+        "level_score": float(evaluation_meta.get("level_score", 0.0)),
+        "model_version": evaluation_meta.get("model_version"),
+        "adaptive_mode": evaluation_meta.get("adaptive_mode") == "True",
+        "questions_evaluated": int(evaluation_meta.get("questions_evaluated", len(question_results))),
+        "question_results": question_results,
+        "evaluation_meta": evaluation_meta,
+    }
+    return {
+        **response_dict,
+        "prediction": prediction,
+    }
+
+
+@app.post("/predict")
+def predict(payload: PredictRequest) -> dict:
     """
     Endpoint principal de predicción/evaluación adaptativa.
     
@@ -73,13 +123,10 @@ def predict(payload: PredictRequest) -> PredictResponse:
     """
     try:
         response = model.predict_adaptive(payload)
-        response_summary = response.model_dump(mode="json", exclude={"per_question"})
-        logger.info(
-            "RESPONSE OF POST: http://127.0.0.1:8000/predict :\n%s",
-            json.dumps(response_summary, ensure_ascii=False, indent=4),
-        )
-        return response
+        backend_payload = _build_backend_prediction_payload(response)
+        return backend_payload
     except Exception as exc:
+        logger.exception("Error while processing /predict")
         raise HTTPException(
             status_code=400,
             detail=f"Error en predicción: {str(exc)}",
@@ -194,7 +241,7 @@ def info() -> dict:
             "video_future": True,
             "delf_rubrics": True,
             "bias_checking": True,
-            "human_review": True,
+            "human_review": False,
         },
         "recent_training": model.training_history[-3:] if model.training_history else [],
     }

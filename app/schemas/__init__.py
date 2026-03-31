@@ -9,7 +9,7 @@ from __future__ import annotations
 
 from datetime import datetime
 from enum import Enum
-from typing import Dict, List, Optional
+from typing import Any, Dict, List, Optional
 
 from pydantic import BaseModel, Field
 
@@ -45,6 +45,23 @@ class LearnerBackground(str, Enum):
     advanced = "advanced"
     normal = "normal"
     none = "none"
+
+
+class ResponseMode(str, Enum):
+    TEXT = "TEXT"
+    SPEECH = "SPEECH"
+    OBJECTIVE = "OBJECTIVE"
+
+    @classmethod
+    def _missing_(cls, value):  # type: ignore[override]
+        if value is None:
+            return None
+        if isinstance(value, str):
+            normalized = value.strip().upper()
+            for member in cls:
+                if member.value == normalized:
+                    return member
+        return None
 
 
 class DELFLevel(str, Enum):
@@ -107,6 +124,14 @@ class OpenQuestionRubric(BaseModel):
     level: DELFLevel = Field(description="Nivel DELF esperado")
     expected_min_words: int = Field(default=20, ge=1)
     expected_keywords: List[str] = Field(default_factory=list)
+    task_type: Optional[str] = Field(
+        default=None,
+        description="Tipo de tarea esperada: description, narrative, opinion, process, comparison, explanation",
+    )
+    required_points: List[str] = Field(
+        default_factory=list,
+        description="Ideas obligatorias o altamente recomendadas para realizar la tarea",
+    )
     criteria_weights: RubricCriteria = Field(default_factory=RubricCriteria)
 
     class Config:
@@ -115,6 +140,8 @@ class OpenQuestionRubric(BaseModel):
                 "level": "A1",
                 "expected_min_words": 20,
                 "expected_keywords": ["aujourd'hui", "bien", "travail"],
+                "task_type": "description",
+                "required_points": ["qué hiciste", "cómo te sentiste"],
                 "criteria_weights": {
                     "task_realisation": 0.25,
                     "coherence": 0.20,
@@ -173,6 +200,14 @@ class OpenQuestion(BaseModel):
     examples_answers: List[ExampleAnswer] = Field(default_factory=list)
 
 
+class MediaContextItem(BaseModel):
+    kind: str
+    url: Optional[str] = None
+    description: Optional[str] = None
+    transcript: Optional[str] = None
+    media_file_id: Optional[str] = None
+
+
 class QuestionForExam(BaseModel):
     """Pregunta durante un examen de predicción."""
 
@@ -180,12 +215,56 @@ class QuestionForExam(BaseModel):
     type: QuestionType
     text: str
     language: Language = Language.fr
+    response_mode: Optional[ResponseMode] = None
+    stimulus_type: Optional[str] = None
+    difficulty: Optional[int] = Field(
+        default=None,
+        ge=1,
+        le=5,
+        description="Dificultad opcional para evaluar preguntas no precargadas",
+    )
+    expected_keywords: Optional[List[str]] = Field(
+        default=None,
+        description="Keywords esperadas para preguntas abiertas",
+    )
+    min_word_count: Optional[int] = Field(
+        default=None,
+        ge=1,
+        description="Mínimo orientativo de palabras para writing_text; señal de apoyo, no umbral rígido",
+    )
+    rubric: Optional[OpenQuestionRubric] = Field(
+        default=None,
+        description="Rúbrica inline para preguntas abiertas",
+    )
+    options: Optional[List[str]] = Field(
+        default=None,
+        description="Opciones disponibles para preguntas de elección",
+    )
+    answer: Optional[str] = Field(
+        default=None,
+        description="Respuesta correcta inline para SINGLE_CHOICE / MCQ / IMAGE",
+    )
+    accepted_answers: Optional[List[str]] = Field(
+        default=None,
+        description="Respuestas aceptadas para FILL_BLANK",
+    )
+    correct_order: Optional[List[str]] = Field(
+        default=None,
+        description="Orden correcto para ORDERING",
+    )
     # Para IMAGE
     image_url: Optional[str] = Field(default=None, description="URL o referencia de imagen (para IMAGE)")
     image_description: Optional[str] = Field(
         default=None,
         description="Descripción textual de la imagen mostrada al candidato (para IMAGE)",
     )
+    audio_url: Optional[str] = Field(default=None, description="URL o referencia de audio")
+    video_url: Optional[str] = Field(default=None, description="URL o referencia de video")
+    audio_transcript: Optional[str] = Field(default=None, description="Transcripción del audio de estímulo")
+    video_transcript: Optional[str] = Field(default=None, description="Transcripción del video de estímulo")
+    video_description: Optional[str] = Field(default=None, description="Descripción textual del video")
+    media_context: List[MediaContextItem] = Field(default_factory=list)
+    supplemental_context_text: Optional[str] = None
     # Para ORDERING: elementos disponibles en orden aleatorio
     elements: Optional[List[str]] = Field(default=None, description="Elementos a ordenar (para ORDERING)")
 
@@ -195,11 +274,17 @@ class QuestionResponse(BaseModel):
 
     question_id: str
     type: QuestionType
+    response_mode: Optional[ResponseMode] = None
     answer_text: str = Field(default="")
     # Para ORDERING: lista de elementos en el orden que eligió el candidato
     answer_list: Optional[List[str]] = Field(
         default=None,
         description="Respuesta como lista ordenada (para ORDERING)",
+    )
+    word_count: Optional[int] = Field(
+        default=None,
+        ge=0,
+        description="Conteo de palabras reportado por el cliente para writing_text; señal de apoyo",
     )
     time_spent_sec: float = Field(default=0, ge=0)
 
@@ -343,6 +428,10 @@ class QuestionScoreDetail(BaseModel):
     language_detected: Language = Language.fr
     # Solo para WRITING_TEXT / open
     rubric_breakdown: Optional[RubricBreakdown] = None
+    detected_issues: List[str] = Field(default_factory=list)
+    strengths: List[str] = Field(default_factory=list)
+    revision_suggestions: List[str] = Field(default_factory=list)
+    evaluation_details: Dict[str, Any] = Field(default_factory=dict)
     human_score: Optional[float] = Field(default=None, ge=0, le=1)
 
 
@@ -360,8 +449,10 @@ class PredictRequest(BaseModel):
     exam_id: str = Field(description="Identificador único del examen")
     candidate_id: Optional[str] = None
     adaptive: bool = Field(default=False)
+    evaluation_scope: Optional[str] = None
+    scoring_instructions: Optional[str] = None
     questions: List[QuestionForExam] = Field(min_length=1)
-    answers: List[QuestionResponse] = Field(min_length=1)
+    answers: List[QuestionResponse] = Field(default_factory=list)
 
     class Config:
         json_schema_extra = {
@@ -371,13 +462,14 @@ class PredictRequest(BaseModel):
                 "adaptive": True,
                 "questions": [
                     {"question_id": "q1", "type": "writing_text", "text": "Décrivez votre journée."},
-                    {"question_id": "q2", "type": "single_choice", "text": "Quelle couleur est le ciel?"},
-                    {"question_id": "q3", "type": "fill_blank", "text": "Le chat est ___ la table."},
+                    {"question_id": "q2", "type": "single_choice", "text": "Quelle couleur est le ciel?", "answer": "bleu"},
+                    {"question_id": "q3", "type": "fill_blank", "text": "Le chat est ___ la table.", "accepted_answers": ["sur"]},
                     {
                         "question_id": "q4",
                         "type": "ordering",
                         "text": "Ordena las estaciones.",
                         "elements": ["hiver", "printemps", "été", "automne"],
+                        "correct_order": ["printemps", "été", "automne", "hiver"],
                     },
                     {
                         "question_id": "q_img_1",
@@ -385,6 +477,7 @@ class PredictRequest(BaseModel):
                         "text": "Describe what is happening in the image.",
                         "image_description": "A young woman working on a laptop in a coffee shop.",
                         "language": "en",
+                        "answer": "She is working on a laptop.",
                     },
                 ],
                 "answers": [
@@ -432,6 +525,7 @@ __all__ = [
     "QuestionType",
     "Language",
     "LearnerBackground",
+    "ResponseMode",
     "DELFLevel",
     "RubricCriteria",
     "RubricBreakdown",
@@ -440,6 +534,7 @@ __all__ = [
     "QuestionAttempt",
     "MCQQuestion",
     "OpenQuestion",
+    "MediaContextItem",
     "QuestionForExam",
     "QuestionResponse",
     "TrainSample",
