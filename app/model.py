@@ -27,6 +27,7 @@ from sklearn.preprocessing import StandardScaler
 
 from .adaptive_selector import AbilityState, AdaptiveSelector
 from .bias_checker import BiasChecker
+from .nivel_decisor import cefr_to_delf_label, decide_level
 from .open_response_scorer import OpenResponseScorer
 from .scorers.fill_blank_scorer import score_fill_blank
 from .scorers.ordering_scorer import score_ordering
@@ -237,6 +238,120 @@ class OnlineExamModel:
         else:  # B2 solo con scores muy altos
             return "B2"
 
+    def _delf_level_from_label(self, label: str) -> DELFLevel:
+        """Convierte etiqueta de nivel a enum DELFLevel."""
+        for member in DELFLevel:
+            if member.value == label:
+                return member
+        return DELFLevel.A2
+
+    def _ability_to_delf_label(self, ability: float) -> str:
+        return self.adaptive_selector.estimate_delf_level(ability)
+
+    def _infer_competency_key(self, question_payload: Dict, question_type: QuestionType) -> str:
+        """
+        Asigna competencia: co, ce, po o pe.
+        Acepta override en competency o metadata.competency / section_type.
+        """
+        explicit = question_payload.get("competency")
+        metadata = question_payload.get("metadata") or {}
+        if not explicit and isinstance(metadata, dict):
+            explicit = metadata.get("competency")
+        if explicit in {"co", "ce", "po", "pe"}:
+            return explicit
+
+        section = (
+            question_payload.get("section_type")
+            or metadata.get("section_type")
+            or ""
+        )
+        section_upper = str(section).upper()
+        if section_upper in {"LISTENING", "ORAL_COMPREHENSION", "COMPREHENSION_ORALE"}:
+            return "co"
+        if section_upper in {"READING", "WRITTEN_COMPREHENSION", "COMPREHENSION_ECRITE"}:
+            return "ce"
+        if section_upper in {"SPEAKING", "ORAL_PRODUCTION", "PRODUCTION_ORALE"}:
+            return "po"
+        if section_upper in {"WRITING", "WRITTEN_PRODUCTION", "PRODUCTION_ECRITE"}:
+            return "pe"
+
+        if question_type.is_speaking():
+            return "po"
+        if question_type.is_open_text():
+            return "pe"
+        if question_payload.get("audio_url") or question_payload.get("audio_transcript"):
+            return "co"
+        for item in question_payload.get("media_context") or []:
+            if isinstance(item, dict) and str(item.get("kind", "")).lower() in {"audio", "listening"}:
+                return "co"
+        if question_type.is_choice_based() or question_type.is_fill_blank() or question_type.is_ordering():
+            return "ce"
+        if question_type == QuestionType.IMAGE:
+            return "pe"
+        return "ce"
+
+    def _aggregate_competency_scores(
+        self,
+        request: PredictRequest,
+        answers_by_id: Dict[str, QuestionResponse],
+    ) -> Dict[str, List[float]]:
+        """Puntúa todas las preguntas respondidas y agrupa por competencia."""
+        buckets: Dict[str, List[float]] = {key: [] for key in ("co", "ce", "po", "pe")}
+
+        for question in request.questions:
+            answer = answers_by_id.get(question.question_id)
+            if not answer:
+                continue
+
+            question_payload = question.model_dump(mode="python")
+            answer_payload = answer.model_dump(mode="python")
+            competency = self._infer_competency_key(question_payload, question.type)
+
+            response_mode = self._resolve_response_mode(question_payload, answer_payload)
+            eval_type = question.type
+            if response_mode == ResponseMode.TEXT and not question.type.is_open_text():
+                eval_type = QuestionType.WRITING_TEXT
+            elif response_mode == ResponseMode.SPEECH:
+                eval_type = QuestionType.SPEAKING_RECORD
+
+            score_detail = self._evaluate_question(
+                question_payload=question_payload,
+                answer_payload=answer_payload,
+                question_id=question.question_id,
+                question_type=eval_type,
+                question_text=question.text,
+                answer_text=answer.answer_text,
+                answer_list=answer.answer_list,
+                language=question.language,
+                time_spent_sec=answer.time_spent_sec,
+            )
+            buckets[competency].append(float(score_detail.score))
+
+        return buckets
+
+    def _competency_levels_from_scores(
+        self, buckets: Dict[str, List[float]]
+    ) -> Optional[Dict[str, str]]:
+        """Convierte medias por competencia a etiquetas DELF."""
+        levels: Dict[str, str] = {}
+        for key, scores in buckets.items():
+            if not scores:
+                continue
+            avg = sum(scores) / len(scores)
+            levels[key] = self._ability_to_delf_label(avg)
+        if len(levels) == 4:
+            return levels
+        return None
+
+    def _estimate_level_from_competencies(
+        self,
+        competency_levels: Dict[str, str],
+    ) -> tuple[DELFLevel, str, str]:
+        """Aplica reglas de nivel_decisor y devuelve nivel DELF + regla + banda CEFR."""
+        cefr_level, rule_name = decide_level(competency_levels)
+        delf_label = cefr_to_delf_label(cefr_level)
+        return self._delf_level_from_label(delf_label), rule_name, cefr_level
+
     # New Methods (Adaptive Testing)
 
     def predict_adaptive(self, request: PredictRequest) -> PredictResponse:
@@ -362,9 +477,24 @@ class OnlineExamModel:
             # Blended score: calidad lingüística (80%) + precisión global (20%)
             level_score = writing_avg * 0.8 + overall_avg * 0.2
 
-            estimated_level = DELFLevel(
-                self.adaptive_selector.estimate_delf_level(level_score)
-            )
+            competency_buckets = self._aggregate_competency_scores(request, answers_by_id)
+            competency_levels_partial = {
+                key: self._ability_to_delf_label(sum(scores) / len(scores))
+                for key, scores in competency_buckets.items()
+                if scores
+            }
+            level_assignment_rule = "writing_blended"
+            assigned_cefr = self.adaptive_selector.estimate_delf_level(level_score)
+
+            competency_levels_full = self._competency_levels_from_scores(competency_buckets)
+            if competency_levels_full:
+                estimated_level, level_assignment_rule, assigned_cefr = (
+                    self._estimate_level_from_competencies(competency_levels_full)
+                )
+            else:
+                estimated_level = self._delf_level_from_label(
+                    self.adaptive_selector.estimate_delf_level(level_score)
+                )
 
             # Recomendación para siguiente pregunta
             next_recommendation = None
@@ -386,6 +516,9 @@ class OnlineExamModel:
                 "writing_avg": str(round(writing_avg, 4)),
                 "overall_avg": str(round(overall_avg, 4)),
                 "level_score": str(round(level_score, 4)),
+                "level_assignment_rule": level_assignment_rule,
+                "assigned_cefr": assigned_cefr,
+                "competency_levels": json.dumps(competency_levels_partial, ensure_ascii=False),
                 "scoring_scope": request.evaluation_scope or "open_responses_only",
                 "response_modes_evaluated": "TEXT,SPEECH",
             }
